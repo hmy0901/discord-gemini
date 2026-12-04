@@ -28,6 +28,12 @@
     "auto_reply_channel_ids": [],
     "custom_commands": [],
     "presence_status": "online",
-    "activity_type": "playing"
+    "activity_type": "playing",
+    "auto_mod": true,
+    "admin_models": [
+      "gemini-3.5-flash-lite",
+      "gemini-3.1-flash-lite"
+    ],
+    "admin_api_keys": []
   }
 ]
