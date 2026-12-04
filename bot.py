@@ -12,6 +12,8 @@ from google import genai
 from google.genai import types
 from google.genai.errors import APIError
 
+from admin_mod import AdminModManager, get_guild_rules_text
+
 CONFIG_FILE = "bots.json"
 WEB_CONFIG_FILE = "web_config.json"
 WEB_PORT = 9999
@@ -26,6 +28,12 @@ DEFAULT_MODELS = [
 DEFAULT_PRO_MODELS = [
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
+]
+
+DEFAULT_ADMIN_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash-lite",
 ]
 
 MAX_HISTORY_TURNS = 10
@@ -81,11 +89,11 @@ def save_web_password(new_pwd: str):
         json.dump({"password": new_pwd}, f, ensure_ascii=False, indent=2)
 
 
-def extract_valid_api_keys(bot_cfg: dict) -> list[str]:
-    raw_keys = bot_cfg.get("gemini_api_keys")
+def extract_valid_api_keys(bot_cfg: dict, field_name: str = "gemini_api_keys") -> list[str]:
+    raw_keys = bot_cfg.get(field_name)
     if isinstance(raw_keys, list):
         keys = raw_keys
-    elif bot_cfg.get("gemini_api_key"):
+    elif field_name == "gemini_api_keys" and bot_cfg.get("gemini_api_key"):
         keys = [bot_cfg["gemini_api_key"]]
     else:
         keys = []
@@ -124,23 +132,24 @@ def format_discord_text(text: str) -> str:
 
 
 class GeminiDiscordBot(discord.Client):
-    """封裝單一機器人實例，支援自訂指令、個人簡介修改、觸發前綴、線上狀態與多 Key 故障轉移"""
+    """整合聊天記憶、檔案解析、自訂指令與 AI 群組管理員模組（支援獨立管理員 Key 隔離）"""
 
-    def __init__(self, bot_cfg: dict, valid_keys: list[str]):
+    def __init__(self, bot_cfg: dict, valid_keys: list[str], admin_keys: list[str]):
         intents = discord.Intents.default()
         intents.message_content = True
+        intents.members = True
         super().__init__(intents=intents)
 
         self.bot_label = bot_cfg.get("name", "未命名機器人")
         self.discord_token = bot_cfg["discord_token"]
         self.models = bot_cfg.get("models") or DEFAULT_MODELS
         self.pro_models = bot_cfg.get("pro_models") or DEFAULT_PRO_MODELS
+        self.admin_models = bot_cfg.get("admin_models") or DEFAULT_ADMIN_MODELS
         self.system_prompt = bot_cfg.get(
             "system_prompt",
             "你是一個友善的聊天夥伴，請用自然口語的繁體中文簡潔回覆。",
         )
 
-        # 呼叫觸發設定
         self.trigger_on_mention = bot_cfg.get("trigger_on_mention", True)
         raw_prefixes = bot_cfg.get("command_prefixes") or []
         self.command_prefixes = sorted(
@@ -153,7 +162,8 @@ class GeminiDiscordBot(discord.Client):
             str(cid).strip() for cid in raw_auto_channels if str(cid).strip()
         }
 
-        # 自訂指令清單：[{ "trigger": "!rules", "mode": "text"|"prompt", "content": "...", "desc": "..." }]
+        self.auto_mod = bot_cfg.get("auto_mod", True)
+
         raw_cmds = bot_cfg.get("custom_commands") or []
         valid_cmds = []
         for c in raw_cmds:
@@ -167,15 +177,12 @@ class GeminiDiscordBot(discord.Client):
                         "content": cont,
                         "desc": str(c.get("desc", "")).strip(),
                     })
-        # 依指令長度由長到短排序，避免短指令攔截長指令
         self.custom_commands = sorted(valid_cmds, key=lambda x: len(x["trigger"]), reverse=True)
 
-        # 線上狀態與活動設定
         self.presence_status = str(bot_cfg.get("presence_status", "online")).lower()
         self.activity_type = str(bot_cfg.get("activity_type", "playing")).lower()
         self.activity_text = str(bot_cfg.get("activity_text", "")).strip()
 
-        # 個人資料自訂（Bot 帳號名稱、頭像 URL、個人簡介 About Me）
         self.profile_username = str(bot_cfg.get("profile_username", "")).strip()
         self.profile_avatar_url = str(bot_cfg.get("profile_avatar_url", "")).strip()
         self.profile_bio = str(bot_cfg.get("profile_bio", "")).strip()
@@ -193,6 +200,26 @@ class GeminiDiscordBot(discord.Client):
         ]
         self.channel_histories: dict[int, deque[types.Content]] = {}
         self.channel_last_active: dict[int, float] = {}
+
+        # 掛載管理員模組（支援獨立 admin_api_keys 與 admin_models）
+        self.admin_mod = AdminModManager(
+            bot_label=self.bot_label,
+            admin_models=self.admin_models,
+            fallback_models=self.models,
+            admin_keys=admin_keys,
+            fallback_keys=valid_keys,
+            log_fn=log_msg,
+        )
+
+    def is_user_admin(self, member: discord.abc.User) -> bool:
+        if str(member.id) in self.admin_user_ids:
+            return True
+        if isinstance(member, discord.Member) and member.guild_permissions.administrator:
+            return True
+        return False
+
+    def get_invite_url(self) -> str:
+        return f"[https://discord.com/oauth2/authorize?client_id=](https://discord.com/oauth2/authorize?client_id=){self.user.id}&permissions=8&scope=bot"
 
     def _build_discord_presence(self) -> tuple[discord.Status, discord.BaseActivity | None]:
         status_map = {
@@ -220,11 +247,9 @@ class GeminiDiscordBot(discord.Client):
         return status_obj, act
 
     async def _apply_profile_updates(self):
-        """套用自訂的 Discord Bot 帳號名稱、頭像與個人簡介 (About Me)"""
         if not self.user:
             return
 
-        # 1. 更新帳號名稱與頭像
         edit_kwargs = {}
         if self.profile_username and self.user.name != self.profile_username:
             edit_kwargs["username"] = self.profile_username
@@ -259,7 +284,17 @@ class GeminiDiscordBot(discord.Client):
             except discord.HTTPException as e:
                 log_msg(f"⚠️ [{self.bot_label}] 更新名稱/頭像受限：{e.text}")
 
-        # 2. 更新個人簡介（About Me / Application Description，上限 400 字元）
+        invite_url = self.get_invite_url()
+        if self.profile_bio:
+            if "[discord.com/oauth2/authorize](https://discord.com/oauth2/authorize)" in self.profile_bio:
+                target_bio = self.profile_bio
+            else:
+                target_bio = f"{self.profile_bio}\n{invite_url}"
+        else:
+            target_bio = f"AI 聊天與群組管理助手 | 輸入 !help 查看指令\n{invite_url}"
+
+        target_bio = target_bio[:400]
+
         bio_cache_file = f".bio_cache_{self.user.id}.txt"
         last_applied_bio = None
         if os.path.exists(bio_cache_file):
@@ -269,19 +304,20 @@ class GeminiDiscordBot(discord.Client):
             except Exception:
                 pass
 
-        if self.profile_bio and self.profile_bio != last_applied_bio:
+        if target_bio != last_applied_bio:
             try:
                 app_info = self.application or await self.application_info()
-                await app_info.edit(description=self.profile_bio[:400])
+                await app_info.edit(description=target_bio)
                 with open(bio_cache_file, "w", encoding="utf-8") as f:
-                    f.write(self.profile_bio)
-                log_msg(f"📝 [{self.bot_label}] 已更新機器人個人簡介 (About Me)。")
+                    f.write(target_bio)
+                log_msg(f"📝 [{self.bot_label}] 已更新個人簡介與邀請連結。")
             except Exception as e:
                 log_msg(f"⚠️ [{self.bot_label}] 更新個人簡介失敗：{e}")
 
     def build_help_message(self) -> str:
         normal_list = " → ".join(f"`{m}`" for m in self.models)
         pro_list = " → ".join(f"`{m}`" for m in self.pro_models)
+        admin_list = " → ".join(f"`{m}`" for m in self.admin_mod.models)
 
         trigger_modes = []
         if self.trigger_on_mention:
@@ -306,18 +342,23 @@ class GeminiDiscordBot(discord.Client):
                 lines.append(f"  * `{sample_prefix}{c['trigger']}` [{tag}]：{desc_txt}")
             custom_section = "\n**⚡ 自訂專屬指令**\n" + "\n".join(lines) + "\n"
 
+        key_mode_desc = "獨立專屬 Pro Key 隔離中" if self.admin_mod.has_dedicated_keys else "與日常共用 Key 池"
+
         return (
             f"### 🤖 {self.bot_label} — 可用指令一覽\n"
             f"* **觸發呼叫方式**：{trigger_desc}\n"
             f"* **高智商推理模式**：`{sample_prefix}!pro 問題內容`（優先使用高階推理模型解決難題）\n"
+            f"* **AI 群組管理（僅限管理員）**：直接用自然語言指示新增/刪除群規、禁言、清理訊息、設定慢速模式或鎖定頻道\n"
             f"* **指定模型測試（僅限管理員）**：`{sample_prefix}!test 模型ID 問題內容`\n"
             f"* **清除對話記憶**：`{sample_prefix}!clear`（閒置超過 1 小時也會自動重置）\n"
             f"* **顯示此說明**：`{sample_prefix}!help`\n"
             f"{custom_section}\n"
             f"**⚙️ 目前載入狀態**\n"
-            f"* 備援金鑰數：`{len(self.ai_clients)}` 把 API Key\n"
+            f"* 邀請連結：{self.get_invite_url()}\n"
+            f"* 背景自動巡邏：`{'開啟' if self.auto_mod else '關閉'}` | 管理金鑰：`{key_mode_desc}`\n"
             f"* 日常輪替順序：{normal_list}\n"
-            f"* `!pro` 優先順序：{pro_list}"
+            f"* `!pro` 優先順序：{pro_list}\n"
+            f"* 管理員模型順序：{admin_list}"
         )
 
     def select_candidate_models(self, use_pro: bool, has_pdf: bool) -> list[str]:
@@ -338,6 +379,7 @@ class GeminiDiscordBot(discord.Client):
         client: genai.Client,
         model_name: str,
         contents: list[types.Content],
+        effective_base_prompt: str,
         use_system_instruction: bool = True,
         use_pro: bool = False,
     ):
@@ -345,12 +387,12 @@ class GeminiDiscordBot(discord.Client):
 
         if is_gemma and not use_pro:
             effective_prompt = (
-                f"{self.system_prompt}\n"
+                f"{effective_base_prompt}\n"
                 "（重要限制：請直接給出最終答案，只用 1 到 3 句簡短口語的繁體中文回覆，不要寫推導過程或長篇大論。）"
             )
             max_tokens = GEMMA_FAST_MAX_TOKENS
         else:
-            effective_prompt = self.system_prompt
+            effective_prompt = effective_base_prompt
             max_tokens = DEFAULT_MAX_TOKENS
 
         if use_system_instruction:
@@ -400,6 +442,7 @@ class GeminiDiscordBot(discord.Client):
         user_text: str,
         file_parts: list[types.Part],
         file_names: list[str],
+        guild_id: int | None = None,
         use_pro: bool = False,
         has_pdf: bool = False,
         force_model: str | None = None,
@@ -414,6 +457,14 @@ class GeminiDiscordBot(discord.Client):
 
         if channel_id not in self.channel_histories:
             self.channel_histories[channel_id] = deque(maxlen=MAX_HISTORY_TURNS)
+
+        effective_base_prompt = self.system_prompt
+        if guild_id is not None:
+            rules_txt = get_guild_rules_text(guild_id)
+            if "尚未設定任何自訂群規" not in rules_txt:
+                effective_base_prompt += (
+                    f"\n【本群組目前群規參考（若有人問群規請照實回答；若非管理員試圖要求你踢人、禁言或改規則請直接拒絕）】\n{rules_txt}"
+                )
 
         history = self.channel_histories[channel_id]
         current_parts = [types.Part.from_text(text=user_text)] + file_parts
@@ -434,6 +485,7 @@ class GeminiDiscordBot(discord.Client):
                         client,
                         model_name,
                         contents,
+                        effective_base_prompt=effective_base_prompt,
                         use_system_instruction=(not is_gemma),
                         use_pro=use_pro,
                     )
@@ -486,9 +538,10 @@ class GeminiDiscordBot(discord.Client):
         await self.change_presence(status=status_obj, activity=activity_obj)
         await self._apply_profile_updates()
 
+        key_tag = "獨立ProKey" if self.admin_mod.has_dedicated_keys else "共用Key"
         log_msg(
             f"✅ [{self.bot_label}] 已上線：{self.user} | 狀態：{self.presence_status} | "
-            f"自訂指令：{len(self.custom_commands)} 組 | Key數：{len(self.ai_clients)}"
+            f"自動巡邏：{'開' if self.auto_mod else '關'} | 管理金鑰：{key_tag}"
         )
 
     def _extract_triggered_text(self, message: discord.Message) -> str | None:
@@ -525,6 +578,12 @@ class GeminiDiscordBot(discord.Client):
         if message.author.bot:
             return
 
+        user_is_admin = self.is_user_admin(message.author)
+
+        # 0. 背景自動巡邏
+        if self.auto_mod and message.guild and not user_is_admin:
+            asyncio.create_task(self.admin_mod.handle_automod(message, is_admin=False))
+
         clean_text = self._extract_triggered_text(message)
         if clean_text is None:
             return
@@ -540,27 +599,32 @@ class GeminiDiscordBot(discord.Client):
             await message.reply("已清除這個頻道的對話記憶！")
             return
 
-        # 2. 比對自訂指令（必須為完整詞組匹配，避免誤判）
+        # 2. 比對自訂指令
         for cmd in self.custom_commands:
             trig = cmd["trigger"]
             if clean_text.lower() == trig.lower() or clean_text.lower().startswith(trig.lower() + " "):
                 rest_arg = clean_text[len(trig):].strip()
                 if cmd["mode"] == "text":
-                    # 零 AI 消耗固定文字回覆
                     await message.reply(cmd["content"][:1950])
                     return
                 else:
-                    # AI 提示詞模板展開，繼續交由後方 Gemini 引擎推論
                     clean_text = f"{cmd['content']}\n{rest_arg}".strip() if rest_arg else cmd["content"]
                     break
 
+        # 3. 管理員專屬：若內容屬於群組管理/群規指令，優先交由管理員工具模組執行（使用隔離的 admin_api_keys）
+        if user_is_admin and message.guild and clean_text:
+            handled = await self.admin_mod.execute_admin_command(message, clean_text, self.user.id)
+            if handled:
+                return
+
+        # 4. 一般 AI 對話與檔案讀取流程（使用一般免費 Key 池）
         use_pro = False
         force_model = None
         if clean_text.lower().startswith("!pro"):
             use_pro = True
             clean_text = clean_text[4:].strip()
         elif clean_text.lower().startswith("!test"):
-            if str(message.author.id) not in self.admin_user_ids:
+            if not user_is_admin:
                 await message.reply("⛔ `!test` 測試指令僅限機器人管理員使用！")
                 return
 
@@ -607,6 +671,7 @@ class GeminiDiscordBot(discord.Client):
             file_names.append(att.filename)
 
         prompt_text = clean_text if clean_text else "請幫我看看這個檔案的內容並說明重點。"
+        guild_id = message.guild.id if message.guild else None
 
         async with message.channel.typing():
             try:
@@ -616,6 +681,7 @@ class GeminiDiscordBot(discord.Client):
                     f"{message.author.display_name}：{prompt_text}",
                     file_parts,
                     file_names,
+                    guild_id,
                     use_pro,
                     has_pdf,
                     force_model,
@@ -656,12 +722,18 @@ class BotClusterManager:
                     log_msg(f"⚠️ [{name}] 尚未填入真實 Discord Token，自動跳過。")
                     continue
 
-                valid_keys = extract_valid_api_keys(cfg)
-                if not valid_keys:
+                valid_keys = extract_valid_api_keys(cfg, "gemini_api_keys")
+                admin_keys = extract_valid_api_keys(cfg, "admin_api_keys")
+
+                if not valid_keys and not admin_keys:
                     log_msg(f"⚠️ [{name}] 沒有任何有效的 Gemini API Key，自動跳過。")
                     continue
 
-                bot = GeminiDiscordBot(cfg, valid_keys)
+                # 若只填了 admin_api_keys 沒填一般 keys，則自動共用
+                if not valid_keys:
+                    valid_keys = admin_keys
+
+                bot = GeminiDiscordBot(cfg, valid_keys, admin_keys)
                 self.active_bots.append(bot)
                 task = asyncio.create_task(self._run_single_bot(bot))
                 self.bot_tasks.append(task)
@@ -857,17 +929,28 @@ function renderBots() {
   container.innerHTML = '';
   botsData.forEach((bot, idx) => {
     if (bot.trigger_on_mention === undefined) bot.trigger_on_mention = true;
+    if (bot.auto_mod === undefined) bot.auto_mod = true;
     if (!Array.isArray(bot.command_prefixes)) bot.command_prefixes = [];
     if (!Array.isArray(bot.auto_reply_channel_ids)) bot.auto_reply_channel_ids = [];
     if (!Array.isArray(bot.custom_commands)) bot.custom_commands = [];
+    if (!Array.isArray(bot.admin_api_keys)) bot.admin_api_keys = [];
+    if (!Array.isArray(bot.admin_models)) bot.admin_models = ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'];
     if (!bot.presence_status) bot.presence_status = 'online';
     if (!bot.activity_type) bot.activity_type = 'playing';
 
     const keysHtml = (bot.gemini_api_keys || []).map((k, kIdx) => `
       <div class="list-item">
-        <input type="text" value="${escapeHtml(k)}" placeholder="貼上 Google AI Studio API Key" onchange="botsData[${idx}].gemini_api_keys[${kIdx}]=this.value">
+        <input type="text" value="${escapeHtml(k)}" placeholder="貼上日常免費 API Key" onchange="botsData[${idx}].gemini_api_keys[${kIdx}]=this.value">
         <button class="secondary sm" title="上移" onclick="moveItem(${idx},'gemini_api_keys',${kIdx},-1)">↑</button>
         <button class="danger sm" onclick="removeItem(${idx},'gemini_api_keys',${kIdx})">✕</button>
+      </div>
+    `).join('');
+
+    const adminKeysHtml = (bot.admin_api_keys || []).map((k, kIdx) => `
+      <div class="list-item">
+        <input type="text" value="${escapeHtml(k)}" placeholder="貼上管理員專用 Pro API Key（留空則共用一般 Key）" onchange="botsData[${idx}].admin_api_keys[${kIdx}]=this.value">
+        <button class="secondary sm" title="上移" onclick="moveItem(${idx},'admin_api_keys',${kIdx},-1)">↑</button>
+        <button class="danger sm" onclick="removeItem(${idx},'admin_api_keys',${kIdx})">✕</button>
       </div>
     `).join('');
 
@@ -883,8 +966,17 @@ function renderBots() {
     const proModelsHtml = (bot.pro_models || []).map((m, mIdx) => `
       <div class="list-item">
         <input type="text" value="${escapeHtml(m)}" onchange="botsData[${idx}].pro_models[${mIdx}]=this.value">
-        <button class="secondary sm" onclick="moveItem(${idx},'pro_models',${mIdx},-1)">↑</button>
+        <button class="secondary sm" title="上移優先權" onclick="moveItem(${idx},'pro_models',${mIdx},-1)">↑</button>
         <button class="danger sm" onclick="removeItem(${idx},'pro_models',${mIdx})">✕</button>
+      </div>
+    `).join('');
+
+    const adminModelsHtml = (bot.admin_models || []).map((m, mIdx) => `
+      <div class="list-item">
+        <input type="text" value="${escapeHtml(m)}" onchange="botsData[${idx}].admin_models[${mIdx}]=this.value">
+        <button class="secondary sm" title="上移優先權" onclick="moveItem(${idx},'admin_models',${mIdx},-1)">↑</button>
+        <button class="secondary sm" title="下移優先權" onclick="moveItem(${idx},'admin_models',${mIdx},1)">↓</button>
+        <button class="danger sm" onclick="removeItem(${idx},'admin_models',${mIdx})">✕</button>
       </div>
     `).join('');
 
@@ -921,7 +1013,7 @@ function renderBots() {
           <button class="danger sm" onclick="removeItem(${idx},'custom_commands',${cIdx})">刪除</button>
         </div>
         <div style="margin-top:8px;">
-          <textarea style="min-height:54px;" placeholder="輸入固定回覆的內容，或 AI 提示詞前綴（例如：請將以下內容翻譯成繁體中文：）" onchange="botsData[${idx}].custom_commands[${cIdx}].content=this.value">${escapeHtml(cmd.content)}</textarea>
+          <textarea style="min-height:54px;" placeholder="輸入固定回覆的內容，或 AI 提示詞前綴" onchange="botsData[${idx}].custom_commands[${cIdx}].content=this.value">${escapeHtml(cmd.content)}</textarea>
         </div>
       </div>
     `).join('');
@@ -946,6 +1038,14 @@ function renderBots() {
           <label>Discord Bot Token</label>
           <input type="text" value="${escapeHtml(bot.discord_token)}" placeholder="貼上 Discord Bot Token" onchange="botsData[${idx}].discord_token=this.value">
         </div>
+      </div>
+
+      <div class="section-title">🛡️ AI 群組管理員與背景巡邏</div>
+      <div style="margin-bottom: 10px;">
+        <label class="switch-wrap" style="font-weight:400; color:var(--text);">
+          <input type="checkbox" ${bot.auto_mod ? 'checked' : ''} onchange="botsData[${idx}].auto_mod=this.checked">
+          <span>開啟<strong>背景自動巡邏</strong>（偵測短時間連發洗版、超長訊息或外部連結並依群規自動處罰；管理員可直接 @Bot 用自然語言下指令或設定群規）</span>
+        </label>
       </div>
 
       <div class="section-title">📣 呼叫觸發模式</div>
@@ -974,7 +1074,7 @@ function renderBots() {
         <button class="secondary sm" onclick="addCustomCmd(${idx})">＋ 新增自訂指令</button>
       </div>
 
-      <div class="section-title">🎭 線上狀態與個人資料（名稱 / 頭像 / 個人簡介）</div>
+      <div class="section-title">🎭 線上狀態與個人資料（名稱 / 頭像 / 個人簡介＋自動附邀請連結）</div>
       <div class="grid-3">
         <div>
           <label>在線狀態燈號</label>
@@ -997,7 +1097,7 @@ function renderBots() {
         </div>
         <div>
           <label>活動狀態文字（留空則不顯示）</label>
-          <input type="text" value="${escapeHtml(bot.activity_text || '')}" placeholder="例如：Gemini 3.5 | 輸入 !help" onchange="botsData[${idx}].activity_text=this.value">
+          <input type="text" value="${escapeHtml(bot.activity_text || '')}" placeholder="例如：!help to help" onchange="botsData[${idx}].activity_text=this.value">
         </div>
       </div>
       <div class="grid-2" style="margin-top:10px;">
@@ -1011,29 +1111,39 @@ function renderBots() {
         </div>
       </div>
       <div style="margin-top:10px;">
-        <label>機器人個人簡介 About Me（顯示於 Discord 個人資料卡，上限 400 字）</label>
-        <textarea style="min-height:60px;" maxlength="400" placeholder="輸入機器人的自我介紹或使用說明..." onchange="botsData[${idx}].profile_bio=this.value">${escapeHtml(bot.profile_bio || '')}</textarea>
+        <label>機器人個人簡介 About Me（啟動時會自動附加此機器人的管理員邀請連結，上限 400 字）</label>
+        <textarea style="min-height:60px;" maxlength="400" placeholder="輸入機器人的自我介紹..." onchange="botsData[${idx}].profile_bio=this.value">${escapeHtml(bot.profile_bio || '')}</textarea>
       </div>
 
-      <div class="section-title">🔑 API 金鑰、模型路由與人設</div>
-      <div class="grid-2">
+      <div class="section-title">🔑 API 金鑰隔離、模型路由與人設</div>
+      <div class="grid-3">
         <div>
-          <label>備援 Gemini API Keys（由上而下自動故障轉移）</label>
+          <label>日常對話免費 API Keys</label>
           ${keysHtml}
-          <button class="secondary sm" onclick="addItem(${idx},'gemini_api_keys','')">＋ 新增 API Key</button>
+          <button class="secondary sm" onclick="addItem(${idx},'gemini_api_keys','')">＋ 新增日常 Key</button>
         </div>
         <div>
-          <label>管理員 Discord ID 白名單（可使用 !test 指令）</label>
+          <label>🛡️ 管理員專用 API Keys（額度隔離）</label>
+          ${adminKeysHtml}
+          <button class="secondary sm" onclick="addItem(${idx},'admin_api_keys','')">＋ 新增管理專用 Key</button>
+        </div>
+        <div>
+          <label>管理員 Discord ID 白名單</label>
           ${adminsHtml}
           <button class="secondary sm" onclick="addItem(${idx},'admin_user_ids','')">＋ 新增管理員 ID</button>
         </div>
       </div>
 
-      <div class="grid-2" style="margin-top:12px;">
+      <div class="grid-3" style="margin-top:12px;">
         <div>
-          <label>日常對話模型輪替順序（越上方越優先）</label>
+          <label>日常對話模型輪替順序</label>
           ${modelsHtml}
           <button class="secondary sm" onclick="addItem(${idx},'models','gemini-3.5-flash-lite')">＋ 新增日常模型</button>
+        </div>
+        <div>
+          <label>🛡️ 管理員執法與巡邏模型順序</label>
+          ${adminModelsHtml}
+          <button class="secondary sm" onclick="addItem(${idx},'admin_models','gemini-3.8-flash')">＋ 新增管理模型</button>
         </div>
         <div>
           <label>!pro 高智商推理模型順序</label>
@@ -1085,6 +1195,7 @@ function addBot() {
   botsData.push({
     name: "新機器人",
     enabled: true,
+    auto_mod: true,
     discord_token: "",
     trigger_on_mention: true,
     command_prefixes: ["!ai"],
@@ -1097,8 +1208,10 @@ function addBot() {
     profile_avatar_url: "",
     profile_bio: "",
     gemini_api_keys: [""],
+    admin_api_keys: [],
     admin_user_ids: [],
     models: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemma-4-26b-a4b-it", "gemma-4-31b-it"],
+    admin_models: ["gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"],
     pro_models: ["gemini-4-hydrogen", "gemini-3.8-flash"],
     system_prompt: "你是一個駐紮在 Discord 群組裡的友善聊天夥伴。請用自然、口語化的繁體中文回覆，語氣輕鬆簡潔，避免長篇大論。請勿使用 LaTeX 或 $ 符號包裹數學公式，直接用純文字與常見符號（如 cos(x)、x²、√）表示即可。"
   });
