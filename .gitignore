@@ -1,0 +1,21 @@
+# Secrets & config
+bots.json
+.env
+*.env
+
+# Logs & databases
+*.log
+*.db
+*.sqlite
+*.sqlite3
+
+# Python
+__pycache__/
+*.py[cod]
+*.class
+venv/
+.venv/
+env/
+
+# Runtime caches
+.bio_cache_*.txt
