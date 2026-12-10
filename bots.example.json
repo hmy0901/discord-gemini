@@ -12,15 +12,19 @@
     ],
     "models": [
       "gemini-3.5-flash-lite",
-      "gemini-3.1-flash-lite",
-      "gemma-4-26b-a4b-it",
-      "gemma-4-31b-it"
+      "gemini-3.1-flash-lite"
     ],
     "pro_models": [
       "gemini-4-hydrogen",
-      "gemini-3.8-flash"
+      "gemini-3.8-flash",
+      "gemini-3.6-flash",
+      "gemini-3-flash"
     ],
-    "system_prompt": "你是一個駐紮在 Discord 群組裡的友善聊天夥伴。請用自然、口語化的繁體中文回覆，語氣輕鬆簡潔，避免長篇大論。",
+    "fallback_models": [
+      "gemma-4-31b-it",
+      "gemma-4-26b-a4b-it"
+    ],
+    "system_prompt": "你是一個駐紮在 Discord 群組裡的友善 AI 夥伴，請使用自然、流暢的繁體中文回覆。日常閒聊保持輕鬆簡潔；但當使用者明確要求執行任務（如背誦、列舉數據、寫程式、計算、深度分析）或詢問爭議話題時，必須完整、正面且直率地給出結果與明確觀點，嚴禁打太極、裝傻，或以「太長沒意義」、「不能當飯吃」等藉口敷衍省略。請勿使用 LaTeX 或 $ 符號包裹數學公式，直接用純文字與常見符號（如 cos(x)、x²、√）表示即可。",
     "trigger_on_mention": true,
     "command_prefixes": [
       "!ai"
@@ -31,6 +35,7 @@
     "activity_type": "playing",
     "auto_mod": true,
     "admin_models": [
+      "gemini-3.8-flash",
       "gemini-3.5-flash-lite",
       "gemini-3.1-flash-lite"
     ],

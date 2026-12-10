@@ -11,6 +11,68 @@ from google.genai import types
 
 RULES_FILE = "rules.json"
 
+BLOCKED_ZERO_QUOTA_MODELS = (
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-3.1-pro",
+)
+
+DEFAULT_ADMIN_MODELS = [
+    "gemini-3.8-flash",
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
+
+SAFETY_SETTINGS_BLOCK_NONE = [
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
+]
+
+
+def _make_http_options(timeout_ms: int) -> types.HttpOptions:
+    try:
+        return types.HttpOptions(
+            timeout=timeout_ms,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        )
+    except Exception:
+        return types.HttpOptions(timeout=timeout_ms)
+
+
+def _is_blocked_model(model_name: str) -> bool:
+    lowered = model_name.strip().lower()
+    return any(lowered == b or lowered.startswith(b + "-") for b in BLOCKED_ZERO_QUOTA_MODELS)
+
+
+def _is_safety_or_empty(response) -> bool:
+    if response is None:
+        return True
+    candidates = getattr(response, "candidates", None) or []
+    for cand in candidates:
+        reason = getattr(cand, "finish_reason", None)
+        if reason is not None and "SAFETY" in str(reason).upper():
+            return True
+    try:
+        txt = response.text
+    except Exception:
+        txt = ""
+    return not (txt and txt.strip())
+
 
 def load_rules() -> dict:
     if not os.path.exists(RULES_FILE):
@@ -48,8 +110,15 @@ class AdminModManager:
     ):
         self.bot_label = bot_label
         raw_pool = admin_models if admin_models else fallback_models
-        filtered = [m for m in raw_pool if isinstance(m, str) and m.strip() and not m.lower().startswith("gemma")]
-        self.models = filtered or ["gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"]
+        filtered = [
+            m.strip()
+            for m in raw_pool
+            if isinstance(m, str)
+            and m.strip()
+            and not m.strip().lower().startswith("gemma")
+            and not _is_blocked_model(m)
+        ]
+        self.models = filtered or list(DEFAULT_ADMIN_MODELS)
 
         # 優先使用獨立的 admin_api_keys，若未填寫則自動沿用一般備援金鑰；若有填寫則將一般金鑰接在後方作最終保底
         if admin_keys:
@@ -69,7 +138,7 @@ class AdminModManager:
     def _next_client(self) -> genai.Client:
         key = self.api_keys[self.key_idx % len(self.api_keys)]
         self.key_idx += 1
-        return genai.Client(api_key=key)
+        return genai.Client(api_key=key, http_options=_make_http_options(30000))
 
     async def _run_gemini_async(
         self,
@@ -89,6 +158,7 @@ class AdminModManager:
                 cfg_kwargs = {
                     "system_instruction": system_instruction,
                     "temperature": temperature,
+                    "safety_settings": SAFETY_SETTINGS_BLOCK_NONE,
                 }
                 if supports_thinking:
                     cfg_kwargs["thinking_config"] = types.ThinkingConfig(thinking_budget=0)
@@ -103,19 +173,24 @@ class AdminModManager:
                             model=model_name,
                             config=types.GenerateContentConfig(**cfg_kwargs),
                         )
-                        return await asyncio.wait_for(chat.send_message(contents), timeout=12.0)
+                        resp = await asyncio.wait_for(chat.send_message(contents), timeout=20.0)
                     else:
-                        return await asyncio.wait_for(
+                        resp = await asyncio.wait_for(
                             client.aio.models.generate_content(
                                 model=model_name,
                                 contents=contents,
                                 config=types.GenerateContentConfig(**cfg_kwargs),
                             ),
-                            timeout=12.0,
+                            timeout=20.0,
                         )
+                    if not tools and _is_safety_or_empty(resp):
+                        last_err = f"{model_name} 回傳空內容或觸發 SAFETY 過濾"
+                        self.log(f"⚠️ [{self.bot_label}][AdminMod] {last_err}，立即切換備援...")
+                        continue
+                    return resp
                 except asyncio.TimeoutError:
-                    last_err = f"{model_name} 回應逾時 (12s)"
-                    self.log(f"⚠️ [{self.bot_label}][AdminMod] {last_err}")
+                    last_err = f"{model_name} 回應逾時 (20s)"
+                    self.log(f"⚠️ [{self.bot_label}][AdminMod] {last_err}，立即切換備援...")
                 except Exception as e:
                     # 若因 thinking_config 觸發 400 INVALID_ARGUMENT，拔掉該參數立刻重試一次
                     if "400" in str(e) and "thinking_config" in cfg_kwargs:
@@ -126,22 +201,26 @@ class AdminModManager:
                                     model=model_name,
                                     config=types.GenerateContentConfig(**cfg_kwargs),
                                 )
-                                return await asyncio.wait_for(chat.send_message(contents), timeout=12.0)
+                                resp = await asyncio.wait_for(chat.send_message(contents), timeout=20.0)
                             else:
-                                return await asyncio.wait_for(
+                                resp = await asyncio.wait_for(
                                     client.aio.models.generate_content(
                                         model=model_name,
                                         contents=contents,
                                         config=types.GenerateContentConfig(**cfg_kwargs),
                                     ),
-                                    timeout=12.0,
+                                    timeout=20.0,
                                 )
+                            if not tools and _is_safety_or_empty(resp):
+                                last_err = f"{model_name} 回傳空內容或觸發 SAFETY 過濾"
+                                self.log(f"⚠️ [{self.bot_label}][AdminMod] {last_err}，立即切換備援...")
+                                continue
+                            return resp
                         except Exception as inner_e:
                             e = inner_e
 
                     last_err = f"{type(e).__name__}: {e}"
-                    self.log(f"⚠️ [{self.bot_label}][AdminMod] {model_name} 失敗: {last_err}")
-                    await asyncio.sleep(0.2)
+                    self.log(f"⚠️ [{self.bot_label}][AdminMod] {model_name} 失敗: {last_err}，立即切換備援...")
 
         raise RuntimeError(f"所有管理員模型與 API Key 皆呼叫失敗：{last_err}")
 

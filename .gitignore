@@ -1,5 +1,7 @@
 # Secrets & config
 bots.json
+bots.json.bak
+*.bak
 web_config.json
 rules.json
 .env

@@ -18,30 +18,91 @@ CONFIG_FILE = "bots.json"
 WEB_CONFIG_FILE = "web_config.json"
 WEB_PORT = 9999
 
+BLOCKED_ZERO_QUOTA_MODELS = (
+    "gemini-4-neon",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-3.1-pro",
+)
+
+MODEL_ALIASES = {
+    "gemma-4-31b": "gemma-4-31b-it",
+    "gemma-4-26b": "gemma-4-26b-a4b-it",
+}
+
+# 日常預設模型池（Daily Pool：每日各 500 RPD，應付一般閒聊）
 DEFAULT_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
-    "gemma-4-26b-a4b-it",
-    "gemma-4-31b-it",
 ]
 
+# 複雜推理模型池（Complex Pool：每日各 20 RPD，合計 80 RPD）
 DEFAULT_PRO_MODELS = [
     "gemini-4-hydrogen",
     "gemini-3.8-flash",
+    "gemini-3.6-flash",
+    "gemini-3-flash",
 ]
 
+# 保底模型池（Fallback Pool：TPM 上限 16K，自動截斷為最近 4 輪上下文）
+DEFAULT_FALLBACK_MODELS = [
+    "gemma-4-31b-it",
+    "gemma-4-26b-a4b-it",
+]
+
+# 管理員執法與巡邏模型順序
 DEFAULT_ADMIN_MODELS = [
     "gemini-3.8-flash",
-    "gemini-3.1-flash-lite",
     "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+]
+
+DEFAULT_SYSTEM_PROMPT = (
+    "你是一個駐紮在 Discord 群組裡的友善 AI 夥伴，請使用自然、流暢的繁體中文回覆。"
+    "日常閒聊保持輕鬆簡潔；但當使用者明確要求執行任務（如背誦、列舉數據、寫程式、計算、深度分析）或詢問爭議話題時，"
+    "必須完整、正面且直率地給出結果與明確觀點，嚴禁打太極、裝傻，或以「太長沒意義」、「不能當飯吃」等藉口敷衍省略。"
+    "請勿使用 LaTeX 或 $ 符號包裹數學公式，直接用純文字與常見符號（如 cos(x)、x²、√）表示即可。"
+)
+
+SAFETY_SETTINGS_BLOCK_NONE = [
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_HARASSMENT,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_HATE_SPEECH,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_SEXUALLY_EXPLICIT,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
+    types.SafetySetting(
+        category=types.HarmCategory.HARM_CATEGORY_DANGEROUS_CONTENT,
+        threshold=types.HarmBlockThreshold.BLOCK_NONE,
+    ),
 ]
 
 MAX_HISTORY_TURNS = 10
+MAX_HISTORY_MESSAGES = MAX_HISTORY_TURNS * 2
+FALLBACK_MAX_HISTORY_TURNS = 4
+FALLBACK_MAX_HISTORY_MESSAGES = FALLBACK_MAX_HISTORY_TURNS * 2
+FALLBACK_HISTORY_CHAR_LIMIT = 1200
+
 MEMORY_TIMEOUT_SECONDS = 3600  # 閒置超過 1 小時（3600 秒）自動清除記憶
 MAX_FILE_BYTES = 8 * 1024 * 1024
 
-DEFAULT_MAX_TOKENS = 800
-GEMMA_FAST_MAX_TOKENS = 600
+DAILY_TIMEOUT_SECONDS = 30.0
+COMPLEX_TIMEOUT_SECONDS = 120.0
+FALLBACK_TIMEOUT_SECONDS = 30.0
+
+DAILY_MAX_TOKENS = 2048
+COMPLEX_MAX_TOKENS = 8192
+FALLBACK_MAX_TOKENS = 2048
+
+STREAM_EDIT_INTERVAL = 1.6
+STREAM_EDIT_MIN_CHARS = 120
+DISCORD_MSG_LIMIT = 1950
 
 SUPPORTED_MIMES = {
     ".jpg": "image/jpeg",
@@ -105,6 +166,186 @@ def extract_valid_api_keys(bot_cfg: dict, field_name: str = "gemini_api_keys") -
     ]
 
 
+def _make_http_options(timeout_ms: int) -> types.HttpOptions:
+    """建立不進行內建長等待重試的 HttpOptions，確保 429/503/超時能在 1 秒內快速容錯切換"""
+    try:
+        return types.HttpOptions(
+            timeout=timeout_ms,
+            retry_options=types.HttpRetryOptions(attempts=1),
+        )
+    except Exception:
+        return types.HttpOptions(timeout=timeout_ms)
+
+
+def normalize_model_name(model_name: str) -> str:
+    cleaned = str(model_name or "").strip()
+    return MODEL_ALIASES.get(cleaned.lower(), cleaned)
+
+
+def is_blocked_zero_quota_model(model_name: str) -> bool:
+    lowered = str(model_name or "").strip().lower()
+    return any(lowered == b or lowered.startswith(b + "-") for b in BLOCKED_ZERO_QUOTA_MODELS)
+
+
+def sanitize_model_list(raw_models, fallback: list[str]) -> list[str]:
+    if not isinstance(raw_models, list):
+        return list(fallback)
+    cleaned: list[str] = []
+    for item in raw_models:
+        if not isinstance(item, str):
+            continue
+        m = normalize_model_name(item)
+        if not m or is_blocked_zero_quota_model(m):
+            continue
+        if m not in cleaned:
+            cleaned.append(m)
+    return cleaned if cleaned else list(fallback)
+
+
+def is_gemma_model(model_name: str) -> bool:
+    return model_name.lower().startswith("gemma")
+
+
+def is_complex_query(text: str) -> bool:
+    """偵測是否為複雜推理、寫程式、數學推導、長文背誦或要求深度解答的請求"""
+    if not text:
+        return False
+    cleaned = text.strip()
+    lowered = cleaned.lower()
+
+    # 1. 包含程式碼區塊或明顯長篇／多行結構化需求
+    if "```" in cleaned:
+        return True
+    if len(cleaned) >= 180:
+        return True
+    if cleaned.count("\n") >= 3 and len(cleaned) >= 80:
+        return True
+
+    # 2. 關鍵字分類偵測（程式、數學/理工推導、背誦列舉、深度推理與爭議剖析）
+    complex_keywords = (
+        # 程式與開發
+        "寫程式", "程式碼", "代碼", "腳本", "演算法", "資料結構", "除錯", "重構",
+        "實作", "正則", "正規表達式", "函式", "函數", "api", "sql", "regex",
+        "python", "javascript", "typescript", "golang", "rust", "c++", "java",
+        "html", "css", "bash", "powershell", "dockerfile", "algorithm", "debug",
+        "refactor", "implement", "leetcode", "複雜度", "時間複雜度",
+        # 數學與理工推導
+        "微積分", "積分", "微分", "偏微分", "線性代數", "矩陣", "特徵值",
+        "證明", "推導", "公式", "方程式", "不等式", "機率", "統計", "貝氏",
+        "求解", "解題", "計算過程", "算式", "傅立葉", "拉普拉斯", "熱力學",
+        "電磁學", "量子", "電路分析",
+        # 長文背誦、完整列舉與寫作
+        "背誦", "默寫", "全文", "完整列出", "詳細列出", "列舉", "逐條", "從頭到尾",
+        "圓周率", "元素週期表", "長恨歌", "琵琶行", "出師表", "赤壁賦", "滕王閣序",
+        "道德經", "心經", "蘭亭集序", "師說", "岳陽樓記", "企劃書", "論文", "報告大綱",
+        # 深度推理、架構設計與爭議話題
+        "深度分析", "深入分析", "詳細解釋", "詳細說明", "徹底分析", "完整解答",
+        "詳細步驟", "一步一步", "step by step", "比較分析", "優缺點分析", "正反兩面",
+        "邏輯推理", "推理題", "架構設計", "系統設計", "底層原理", "爭議",
+        "全面評估", "詳細教學", "完整教學",
+    )
+    if any(kw in lowered for kw in complex_keywords):
+        return True
+
+    # 3. 偵測要求列出大量項目或位數（例如「列出前100位」「給我50個」）
+    if re.search(r"(前|列出|寫出|背出|給我)\s*\d{2,}\s*(位|個|條|項|句|首|種)", cleaned):
+        return True
+
+    return False
+
+
+def split_discord_message(text: str, limit: int = DISCORD_MSG_LIMIT) -> list[str]:
+    """將超過 Discord 2000 字上限的回覆智慧分段，避免截斷並維持程式碼區塊完整"""
+    if not text:
+        return ["（無內容）"]
+    if len(text) <= limit:
+        return [text]
+
+    chunks: list[str] = []
+    remaining = text
+    open_fence: str | None = None
+
+    while remaining:
+        prefix = f"{open_fence}\n" if open_fence else ""
+        reserve = 6 if open_fence else 0
+        budget = max(200, limit - len(prefix) - reserve)
+
+        if len(remaining) <= budget:
+            piece = prefix + remaining
+            chunks.append(piece)
+            break
+
+        window = remaining[:budget]
+        split_at = window.rfind("\n\n")
+        if split_at < budget // 3:
+            split_at = window.rfind("\n")
+        if split_at < budget // 3:
+            split_at = window.rfind(" ")
+        if split_at < budget // 3:
+            split_at = budget
+
+        part = remaining[:split_at].rstrip()
+        remaining = remaining[split_at:].lstrip("\n")
+
+        # 追蹤此段內程式碼圍欄開關狀態
+        cur_fence = open_fence
+        for line in part.splitlines():
+            stripped = line.strip()
+            if stripped.startswith("```"):
+                if cur_fence is None:
+                    cur_fence = stripped
+                else:
+                    cur_fence = None
+
+        chunk_text = prefix + part
+        if cur_fence is not None:
+            chunk_text += "\n```"
+
+        chunks.append(chunk_text)
+        open_fence = cur_fence
+
+    return chunks
+
+
+def extract_response_text_and_safety(obj) -> tuple[str, bool]:
+    """安全擷取回應或串流 chunk 的文字（忽略 thought 內部思考片段）並偵測是否觸發 SAFETY 過濾"""
+    if obj is None:
+        return "", False
+
+    blocked = False
+    prompt_fb = getattr(obj, "prompt_feedback", None)
+    if prompt_fb is not None:
+        block_reason = getattr(prompt_fb, "block_reason", None)
+        if block_reason is not None and "UNSPECIFIED" not in str(block_reason).upper():
+            blocked = True
+
+    text_parts: list[str] = []
+    candidates = getattr(obj, "candidates", None) or []
+    for cand in candidates:
+        reason = getattr(cand, "finish_reason", None)
+        if reason is not None:
+            r_up = str(reason).upper()
+            if any(flag in r_up for flag in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST")):
+                blocked = True
+        content = getattr(cand, "content", None)
+        parts = getattr(content, "parts", None) or []
+        for p in parts:
+            if getattr(p, "thought", False):
+                continue
+            p_text = getattr(p, "text", None)
+            if p_text:
+                text_parts.append(p_text)
+
+    if text_parts:
+        return "".join(text_parts), blocked
+
+    try:
+        fallback_txt = obj.text or ""
+    except Exception:
+        fallback_txt = ""
+    return fallback_txt, blocked
+
+
 def format_discord_text(text: str) -> str:
     """安全清理 Discord 不支援的 LaTeX 數學符號，同時完整保留程式碼區塊與金額符號"""
     segments = re.split(r"(```[\s\S]*?```)", text)
@@ -142,13 +383,25 @@ class GeminiDiscordBot(discord.Client):
 
         self.bot_label = bot_cfg.get("name", "未命名機器人")
         self.discord_token = bot_cfg["discord_token"]
-        self.models = bot_cfg.get("models") or DEFAULT_MODELS
-        self.pro_models = bot_cfg.get("pro_models") or DEFAULT_PRO_MODELS
-        self.admin_models = bot_cfg.get("admin_models") or DEFAULT_ADMIN_MODELS
-        self.system_prompt = bot_cfg.get(
-            "system_prompt",
-            "你是一個友善的聊天夥伴，請用自然口語的繁體中文簡潔回覆。",
-        )
+
+        raw_models = bot_cfg.get("models")
+        raw_fallback = bot_cfg.get("fallback_models")
+        if isinstance(raw_models, list) and not raw_fallback:
+            # 相容舊設定檔：若 models 內混有 gemma，自動拆分為日常池與保底池
+            non_gemma = [m for m in raw_models if isinstance(m, str) and not is_gemma_model(m.strip())]
+            gemma_in_models = [m for m in raw_models if isinstance(m, str) and is_gemma_model(m.strip())]
+            self.models = sanitize_model_list(non_gemma, DEFAULT_MODELS)
+            self.fallback_models = sanitize_model_list(
+                gemma_in_models if gemma_in_models else DEFAULT_FALLBACK_MODELS,
+                DEFAULT_FALLBACK_MODELS,
+            )
+        else:
+            self.models = sanitize_model_list(raw_models, DEFAULT_MODELS)
+            self.fallback_models = sanitize_model_list(raw_fallback, DEFAULT_FALLBACK_MODELS)
+
+        self.pro_models = sanitize_model_list(bot_cfg.get("pro_models"), DEFAULT_PRO_MODELS)
+        self.admin_models = sanitize_model_list(bot_cfg.get("admin_models"), DEFAULT_ADMIN_MODELS)
+        self.system_prompt = bot_cfg.get("system_prompt") or DEFAULT_SYSTEM_PROMPT
 
         self.trigger_on_mention = bot_cfg.get("trigger_on_mention", True)
         raw_prefixes = bot_cfg.get("command_prefixes") or []
@@ -194,10 +447,15 @@ class GeminiDiscordBot(discord.Client):
             if str(uid).strip() and "貼上" not in str(uid)
         }
 
-        fast_http_options = types.HttpOptions(timeout=10000)
-        self.ai_clients = [
-            genai.Client(api_key=k, http_options=fast_http_options) for k in valid_keys
+        daily_http_options = _make_http_options(int(DAILY_TIMEOUT_SECONDS * 1000))
+        complex_http_options = _make_http_options(int(COMPLEX_TIMEOUT_SECONDS * 1000))
+        self.daily_clients = [
+            genai.Client(api_key=k, http_options=daily_http_options) for k in valid_keys
         ]
+        self.complex_clients = [
+            genai.Client(api_key=k, http_options=complex_http_options) for k in valid_keys
+        ]
+        self.ai_clients = self.daily_clients
         self.channel_histories: dict[int, deque[types.Content]] = {}
         self.channel_last_active: dict[int, float] = {}
 
@@ -219,7 +477,7 @@ class GeminiDiscordBot(discord.Client):
         return False
 
     def get_invite_url(self) -> str:
-        return f"[https://discord.com/oauth2/authorize?client_id=](https://discord.com/oauth2/authorize?client_id=){self.user.id}&permissions=8&scope=bot"
+        return f"https://discord.com/oauth2/authorize?client_id={self.user.id}&permissions=8&scope=bot"
 
     def _build_discord_presence(self) -> tuple[discord.Status, discord.BaseActivity | None]:
         status_map = {
@@ -286,7 +544,7 @@ class GeminiDiscordBot(discord.Client):
 
         invite_url = self.get_invite_url()
         if self.profile_bio:
-            if "[discord.com/oauth2/authorize](https://discord.com/oauth2/authorize)" in self.profile_bio:
+            if "discord.com/oauth2/authorize" in self.profile_bio:
                 target_bio = self.profile_bio
             else:
                 target_bio = f"{self.profile_bio}\n{invite_url}"
@@ -315,8 +573,9 @@ class GeminiDiscordBot(discord.Client):
                 log_msg(f"⚠️ [{self.bot_label}] 更新個人簡介失敗：{e}")
 
     def build_help_message(self) -> str:
-        normal_list = " → ".join(f"`{m}`" for m in self.models)
+        daily_list = " → ".join(f"`{m}`" for m in self.models)
         pro_list = " → ".join(f"`{m}`" for m in self.pro_models)
+        fallback_list = " → ".join(f"`{m}`" for m in self.fallback_models)
         admin_list = " → ".join(f"`{m}`" for m in self.admin_mod.models)
 
         trigger_modes = []
@@ -347,7 +606,7 @@ class GeminiDiscordBot(discord.Client):
         return (
             f"### 🤖 {self.bot_label} — 可用指令一覽\n"
             f"* **觸發呼叫方式**：{trigger_desc}\n"
-            f"* **高智商推理模式**：`{sample_prefix}!pro 問題內容`（優先使用高階推理模型解決難題）\n"
+            f"* **複雜推理模式（串流輸出 / 120s 超時）**：`{sample_prefix}!pro 問題`（亦支援 `!complex`、`!deep`、`!think`；偵測到寫程式、數學推導、背誦或深度分析時也會自動切換）\n"
             f"* **AI 群組管理（僅限管理員）**：直接用自然語言指示新增/刪除群規、禁言、清理訊息、設定慢速模式或鎖定頻道\n"
             f"* **指定模型測試（僅限管理員）**：`{sample_prefix}!test 模型ID 問題內容`\n"
             f"* **清除對話記憶**：`{sample_prefix}!clear`（閒置超過 1 小時也會自動重置）\n"
@@ -356,51 +615,105 @@ class GeminiDiscordBot(discord.Client):
             f"**⚙️ 目前載入狀態**\n"
             f"* 邀請連結：{self.get_invite_url()}\n"
             f"* 背景自動巡邏：`{'開啟' if self.auto_mod else '關閉'}` | 管理金鑰：`{key_mode_desc}`\n"
-            f"* 日常輪替順序：{normal_list}\n"
-            f"* `!pro` 優先順序：{pro_list}\n"
+            f"* 日常預設池 (Daily)：{daily_list}\n"
+            f"* 複雜推理池 (Complex)：{pro_list}\n"
+            f"* 保底模型池 (Fallback / 4輪截斷)：{fallback_list}\n"
             f"* 管理員模型順序：{admin_list}"
         )
 
-    def select_candidate_models(self, use_pro: bool, has_pdf: bool) -> list[str]:
-        if use_pro:
-            candidates = list(dict.fromkeys(self.pro_models + self.models))
+    def _is_complex_model(self, model_name: str) -> bool:
+        if model_name in self.pro_models:
+            return True
+        lowered = model_name.lower()
+        return (not is_gemma_model(lowered)) and ("lite" not in lowered)
+
+    def _build_execution_tiers(
+        self, use_complex: bool, has_pdf: bool, force_model: str | None
+    ) -> list[tuple[str, list[str]]]:
+        """建立分層執行清單：[(tier_name, [model_names])]"""
+        if force_model:
+            tier = (
+                "fallback"
+                if is_gemma_model(force_model) or force_model in self.fallback_models
+                else ("complex" if self._is_complex_model(force_model) else "daily")
+            )
+            return [(tier, [force_model])]
+
+        tiers: list[tuple[str, list[str]]] = []
+        seen: set[str] = set()
+
+        def add_tier(name: str, pool: list[str]):
+            items = []
+            for m in pool:
+                if has_pdf and is_gemma_model(m):
+                    continue
+                if m not in seen:
+                    seen.add(m)
+                    items.append(m)
+            if items:
+                tiers.append((name, items))
+
+        if use_complex:
+            add_tier("complex", self.pro_models)
+            add_tier("daily", self.models)
+            add_tier("fallback", self.fallback_models)
         else:
-            candidates = list(self.models)
+            add_tier("daily", self.models)
+            add_tier("fallback", self.fallback_models)
 
-        if has_pdf:
-            non_gemma = [m for m in candidates if not m.lower().startswith("gemma")]
-            if non_gemma:
-                candidates = non_gemma
+        return tiers
 
-        return candidates
-
-    def _call_model(
+    def _build_contents_for_model(
         self,
-        client: genai.Client,
+        history: deque[types.Content],
+        current_parts: list[types.Part],
+        is_fallback: bool,
+    ) -> list[types.Content]:
+        """針對保底模型池（Gemma 16K TPM）自動截斷為最近 4 輪上下文並限制單則長度"""
+        if not is_fallback:
+            return list(history) + [types.Content(role="user", parts=current_parts)]
+
+        hist_slice = list(history)[-FALLBACK_MAX_HISTORY_MESSAGES:]
+        while hist_slice and hist_slice[0].role != "user":
+            hist_slice.pop(0)
+
+        trimmed_history: list[types.Content] = []
+        for item in hist_slice:
+            new_parts = []
+            for p in item.parts or []:
+                p_txt = getattr(p, "text", None)
+                if p_txt is not None:
+                    if len(p_txt) > FALLBACK_HISTORY_CHAR_LIMIT:
+                        p_txt = p_txt[:FALLBACK_HISTORY_CHAR_LIMIT] + "...（已截斷）"
+                    new_parts.append(types.Part.from_text(text=p_txt))
+                else:
+                    new_parts.append(p)
+            if new_parts:
+                trimmed_history.append(types.Content(role=item.role, parts=new_parts))
+
+        return trimmed_history + [types.Content(role="user", parts=current_parts)]
+
+    def _build_call_payload(
+        self,
         model_name: str,
         contents: list[types.Content],
         effective_base_prompt: str,
-        use_system_instruction: bool = True,
-        use_pro: bool = False,
-    ):
-        is_gemma = model_name.lower().startswith("gemma")
-
-        if is_gemma and not use_pro:
-            effective_prompt = (
-                f"{effective_base_prompt}\n"
-                "（重要限制：請直接給出最終答案，只用 1 到 3 句簡短口語的繁體中文回覆，不要寫推導過程或長篇大論。）"
-            )
-            max_tokens = GEMMA_FAST_MAX_TOKENS
+        tier_name: str,
+    ) -> tuple[list[types.Content], types.GenerateContentConfig]:
+        gemma = is_gemma_model(model_name)
+        if tier_name == "complex":
+            max_tokens = COMPLEX_MAX_TOKENS
+        elif tier_name == "fallback" or gemma:
+            max_tokens = FALLBACK_MAX_TOKENS
         else:
-            effective_prompt = effective_base_prompt
-            max_tokens = DEFAULT_MAX_TOKENS
+            max_tokens = DAILY_MAX_TOKENS
 
-        if use_system_instruction:
+        if not gemma:
             call_contents = contents
-            sys_inst = effective_prompt
+            sys_inst = effective_base_prompt
         else:
             sys_inst = None
-            prefix_part = types.Part.from_text(text=f"【系統設定：{effective_prompt}】\n")
+            prefix_part = types.Part.from_text(text=f"【系統設定：{effective_base_prompt}】\n")
             first_msg = contents[0]
             patched_first = types.Content(
                 role=first_msg.role,
@@ -408,45 +721,48 @@ class GeminiDiscordBot(discord.Client):
             )
             call_contents = [patched_first] + contents[1:]
 
-        if is_gemma and not use_pro:
-            try:
-                config = types.GenerateContentConfig(
-                    system_instruction=sys_inst,
-                    temperature=0.7,
-                    max_output_tokens=max_tokens,
-                    thinking_config=types.ThinkingConfig(thinking_budget=0),
-                )
-                return client.models.generate_content(
-                    model=model_name,
-                    contents=call_contents,
-                    config=config,
-                )
-            except APIError as e:
-                if e.code != 400:
-                    raise e
-
         config = types.GenerateContentConfig(
             system_instruction=sys_inst,
             temperature=0.7,
             max_output_tokens=max_tokens,
+            safety_settings=SAFETY_SETTINGS_BLOCK_NONE,
         )
-        return client.models.generate_content(
-            model=model_name,
-            contents=call_contents,
-            config=config,
-        )
+        return call_contents, config
 
-    def generate_reply_sync(
+    async def _send_final_discord_reply(
         self,
-        channel_id: int,
+        message: discord.Message,
+        reply_text: str,
+        status_msg: discord.Message | None = None,
+    ):
+        clean_reply = format_discord_text(reply_text)
+        chunks = split_discord_message(clean_reply, limit=DISCORD_MSG_LIMIT)
+
+        if status_msg is not None:
+            try:
+                await status_msg.edit(content=chunks[0])
+            except discord.HTTPException:
+                await message.reply(chunks[0])
+            for extra in chunks[1:]:
+                await message.channel.send(extra)
+        else:
+            await message.reply(chunks[0])
+            for extra in chunks[1:]:
+                await message.channel.send(extra)
+
+    async def generate_and_send_reply(
+        self,
+        message: discord.Message,
         user_text: str,
         file_parts: list[types.Part],
         file_names: list[str],
         guild_id: int | None = None,
-        use_pro: bool = False,
+        use_complex: bool = False,
+        trigger_reason: str = "",
         has_pdf: bool = False,
         force_model: str | None = None,
-    ) -> str:
+    ):
+        channel_id = message.channel.id
         now = time.time()
         last_time = self.channel_last_active.get(channel_id, 0)
 
@@ -456,7 +772,7 @@ class GeminiDiscordBot(discord.Client):
             log_msg(f"[{self.bot_label}] 頻道 {channel_id} 閒置超過 1 小時，已自動重置記憶。")
 
         if channel_id not in self.channel_histories:
-            self.channel_histories[channel_id] = deque(maxlen=MAX_HISTORY_TURNS)
+            self.channel_histories[channel_id] = deque(maxlen=MAX_HISTORY_MESSAGES)
 
         effective_base_prompt = self.system_prompt
         if guild_id is not None:
@@ -468,70 +784,236 @@ class GeminiDiscordBot(discord.Client):
 
         history = self.channel_histories[channel_id]
         current_parts = [types.Part.from_text(text=user_text)] + file_parts
-        contents = list(history) + [types.Content(role="user", parts=current_parts)]
 
-        candidate_models = (
-            [force_model]
-            if force_model
-            else self.select_candidate_models(use_pro=use_pro, has_pdf=has_pdf)
+        tiers = self._build_execution_tiers(
+            use_complex=use_complex,
+            has_pdf=has_pdf,
+            force_model=force_model,
         )
+        use_streaming = use_complex or (force_model is not None and self._is_complex_model(force_model))
+
+        if use_complex and trigger_reason:
+            log_msg(f"🧠 [{self.bot_label}] 觸發複雜推理池（{trigger_reason}）")
+
+        status_msg: discord.Message | None = None
+        if use_streaming:
+            placeholder = (
+                f"🧠 正在呼叫高階模型 `{force_model}` 思考中..."
+                if force_model
+                else "🧠 正在呼叫高階模型思考中..."
+            )
+            status_msg = await message.reply(placeholder)
+
         last_error = None
+        dead_keys: set[int] = set()
+        attempt_idx = 0
 
-        for key_idx, client in enumerate(self.ai_clients, start=1):
-            for model_name in candidate_models:
-                try:
-                    is_gemma = model_name.lower().startswith("gemma")
-                    response = self._call_model(
-                        client,
-                        model_name,
-                        contents,
-                        effective_base_prompt=effective_base_prompt,
-                        use_system_instruction=(not is_gemma),
-                        use_pro=use_pro,
-                    )
+        async def _execute_all_tiers() -> tuple[str | None, str | None, int | None]:
+            nonlocal last_error, attempt_idx
+            for tier_name, tier_models in tiers:
+                is_complex_tier = tier_name == "complex"
+                is_fallback_tier = tier_name == "fallback"
+                clients = self.complex_clients if is_complex_tier else self.daily_clients
+                timeout_sec = (
+                    COMPLEX_TIMEOUT_SECONDS
+                    if is_complex_tier
+                    else (FALLBACK_TIMEOUT_SECONDS if is_fallback_tier else DAILY_TIMEOUT_SECONDS)
+                )
 
-                    reply_text = response.text or "（好像沒有想到要說什麼）"
-
-                    if force_model:
-                        reply_text += f"\n-# [測試資訊：Key #{key_idx} | {model_name}]"
-
-                    memory_note = f" [附帶檔案: {', '.join(file_names)}]" if file_names else ""
-                    history.append(
-                        types.Content(
-                            role="user",
-                            parts=[types.Part.from_text(text=user_text + memory_note)],
-                        )
-                    )
-                    history.append(
-                        types.Content(
-                            role="model",
-                            parts=[types.Part.from_text(text=reply_text)],
-                        )
-                    )
-                    self.channel_last_active[channel_id] = time.time()
-                    return reply_text
-
-                except APIError as e:
-                    last_error = e
-                    if e.code in (400, 403) and "key" in str(e).lower():
-                        log_msg(f"[{self.bot_label}] API Key #{key_idx} 無效或受限，切換下一把備援 Key...")
-                        break
-                    if e.code in (429, 404, 500, 502, 503, 504):
-                        log_msg(f"[{self.bot_label}] Key #{key_idx} 的 {model_name} 暫時無法使用 ({e.code})，切換下一個...")
+                for key_idx, client in enumerate(clients, start=1):
+                    if key_idx in dead_keys:
                         continue
-                    raise e
-                except Exception as timeout_or_net_err:
-                    last_error = timeout_or_net_err
-                    log_msg(f"[{self.bot_label}] Key #{key_idx} 的 {model_name} 連線超時或異常，切換下一個...")
-                    continue
 
-            if key_idx < len(self.ai_clients):
-                log_msg(f"[{self.bot_label}] API Key #{key_idx} 無法連線或額度耗盡，自動切換至備援 API Key #{key_idx + 1}...")
+                    for model_name in tier_models:
+                        attempt_idx += 1
+                        is_fallback_ctx = is_fallback_tier or is_gemma_model(model_name)
 
+                        if is_fallback_ctx:
+                            log_msg(
+                                f"🛡️ [{self.bot_label}] 使用保底模型 {model_name}（Key #{key_idx}），"
+                                f"已自動截斷歷史上下文至最近 {FALLBACK_MAX_HISTORY_TURNS} 輪。"
+                            )
+
+                        if status_msg is not None and attempt_idx > 1:
+                            try:
+                                await status_msg.edit(
+                                    content=f"🔄 前一個模型忙碌或受限，正在切換備援模型 `{model_name}`..."
+                                )
+                            except discord.HTTPException:
+                                pass
+
+                        contents = self._build_contents_for_model(
+                            history=history,
+                            current_parts=current_parts,
+                            is_fallback=is_fallback_ctx,
+                        )
+                        call_contents, config = self._build_call_payload(
+                            model_name=model_name,
+                            contents=contents,
+                            effective_base_prompt=effective_base_prompt,
+                            tier_name=tier_name,
+                        )
+
+                        try:
+                            if use_streaming and status_msg is not None:
+                                deadline = time.monotonic() + timeout_sec
+                                stream = await asyncio.wait_for(
+                                    client.aio.models.generate_content_stream(
+                                        model=model_name,
+                                        contents=call_contents,
+                                        config=config,
+                                    ),
+                                    timeout=timeout_sec,
+                                )
+
+                                accumulated = ""
+                                blocked_by_safety = False
+                                last_edit_time = time.monotonic()
+                                last_edit_len = 0
+                                stream_iter = stream.__aiter__()
+
+                                while True:
+                                    remaining = deadline - time.monotonic()
+                                    if remaining <= 0:
+                                        raise asyncio.TimeoutError(
+                                            f"{model_name} 串流超過 {timeout_sec:.0f}s"
+                                        )
+                                    try:
+                                        chunk = await asyncio.wait_for(
+                                            stream_iter.__anext__(),
+                                            timeout=remaining,
+                                        )
+                                    except StopAsyncIteration:
+                                        break
+
+                                    chunk_txt, chunk_blocked = extract_response_text_and_safety(chunk)
+                                    if chunk_blocked:
+                                        blocked_by_safety = True
+                                    if chunk_txt:
+                                        accumulated += chunk_txt
+                                        now_t = time.monotonic()
+                                        if (
+                                            (now_t - last_edit_time >= STREAM_EDIT_INTERVAL and len(accumulated) > last_edit_len)
+                                            or (len(accumulated) - last_edit_len >= STREAM_EDIT_MIN_CHARS and now_t - last_edit_time >= 1.1)
+                                        ):
+                                            preview = format_discord_text(accumulated)
+                                            if len(preview) <= DISCORD_MSG_LIMIT - 20:
+                                                display = preview + " ▍"
+                                            else:
+                                                display = (
+                                                    preview[: DISCORD_MSG_LIMIT - 60]
+                                                    + "\n\n...（⏳ 內容較長持續生成中，完成後將自動分段補齊）"
+                                                )
+                                            try:
+                                                await status_msg.edit(content=display)
+                                            except discord.HTTPException:
+                                                pass
+                                            last_edit_time = now_t
+                                            last_edit_len = len(accumulated)
+
+                                if blocked_by_safety or not accumulated.strip():
+                                    last_error = RuntimeError("SAFETY 或空回應")
+                                    log_msg(
+                                        f"⚠️ [{self.bot_label}] Key #{key_idx} 的 {model_name} "
+                                        f"回傳空內容或觸發 SAFETY 過濾，立即切換下一個模型..."
+                                    )
+                                    continue
+
+                                return accumulated, model_name, key_idx
+
+                            else:
+                                response = await asyncio.wait_for(
+                                    client.aio.models.generate_content(
+                                        model=model_name,
+                                        contents=call_contents,
+                                        config=config,
+                                    ),
+                                    timeout=timeout_sec,
+                                )
+                                reply_text, blocked_by_safety = extract_response_text_and_safety(response)
+                                if blocked_by_safety or not reply_text.strip():
+                                    last_error = RuntimeError("SAFETY 或空回應")
+                                    log_msg(
+                                        f"⚠️ [{self.bot_label}] Key #{key_idx} 的 {model_name} "
+                                        f"回傳空內容或觸發 SAFETY 過濾，立即切換下一個模型..."
+                                    )
+                                    continue
+
+                                return reply_text, model_name, key_idx
+
+                        except APIError as e:
+                            last_error = e
+                            err_str = str(e).lower()
+                            if e.code in (400, 403) and ("key" in err_str or "permission" in err_str):
+                                dead_keys.add(key_idx)
+                                log_msg(
+                                    f"⚠️ [{self.bot_label}] API Key #{key_idx} 無效或受限 ({e.code})，立即切換下一把備援 Key..."
+                                )
+                                break
+                            log_msg(
+                                f"⚠️ [{self.bot_label}] Key #{key_idx} 的 {model_name} "
+                                f"暫時無法使用 ({e.code})，立即切換下一個..."
+                            )
+                            continue
+                        except asyncio.TimeoutError as te:
+                            last_error = te
+                            log_msg(
+                                f"⏱️ [{self.bot_label}] Key #{key_idx} 的 {model_name} "
+                                f"回應逾時 ({timeout_sec:.0f}s)，立即切換下一個..."
+                            )
+                            continue
+                        except Exception as err:
+                            last_error = err
+                            log_msg(
+                                f"⚠️ [{self.bot_label}] Key #{key_idx} 的 {model_name} "
+                                f"發生連線或串流異常 ({type(err).__name__}: {err})，立即切換下一個..."
+                            )
+                            continue
+
+            return None, None, None
+
+        if use_streaming:
+            reply_text, used_model, used_key_idx = await _execute_all_tiers()
+        else:
+            async with message.channel.typing():
+                reply_text, used_model, used_key_idx = await _execute_all_tiers()
+
+        if reply_text is not None and used_model is not None:
+            final_text = reply_text
+            if force_model:
+                final_text += f"\n-# [測試資訊：Key #{used_key_idx} | {used_model}]"
+
+            await self._send_final_discord_reply(message, final_text, status_msg=status_msg)
+
+            memory_note = f" [附帶檔案: {', '.join(file_names)}]" if file_names else ""
+            history.append(
+                types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=user_text + memory_note)],
+                )
+            )
+            history.append(
+                types.Content(
+                    role="model",
+                    parts=[types.Part.from_text(text=reply_text)],
+                )
+            )
+            self.channel_last_active[channel_id] = time.time()
+            return
+
+        err_hint = getattr(last_error, "code", None) or (
+            str(last_error) if last_error else "連線超時"
+        )
         if force_model:
-            return f"❌ 指定測試模型 `{force_model}` 暫時無法回應（原因：{getattr(last_error, 'code', '超時或無回應')}），可能是該模型目前尖峰塞車或名稱不支援。"
-
-        return f"所有 API Key 與模型的免費額度都用完或暫時塞車啦，晚點再找我聊！（狀態：{getattr(last_error, 'code', '連線超時')}）"
+            fail_msg = (
+                f"❌ 指定測試模型 `{force_model}` 暫時無法回應（原因：{err_hint}），"
+                f"可能是該模型目前尖峰塞車、額度耗盡或名稱不支援。"
+            )
+        else:
+            fail_msg = (
+                f"所有 API Key 與模型的免費額度都用完或暫時塞車啦，晚點再找我聊！（狀態：{err_hint}）"
+            )
+        await self._send_final_discord_reply(message, fail_msg, status_msg=status_msg)
 
     async def on_ready(self):
         status_obj, activity_obj = self._build_discord_presence()
@@ -590,7 +1072,7 @@ class GeminiDiscordBot(discord.Client):
 
         # 1. 內建基礎指令
         if clean_text.lower() in ("!help", "/help", "help", "指令", "幫助"):
-            await message.reply(self.build_help_message()[:1950])
+            await self._send_final_discord_reply(message, self.build_help_message())
             return
 
         if clean_text.lower() in ("!clear", "/clear", "忘記對話"):
@@ -605,7 +1087,7 @@ class GeminiDiscordBot(discord.Client):
             if clean_text.lower() == trig.lower() or clean_text.lower().startswith(trig.lower() + " "):
                 rest_arg = clean_text[len(trig):].strip()
                 if cmd["mode"] == "text":
-                    await message.reply(cmd["content"][:1950])
+                    await self._send_final_discord_reply(message, cmd["content"])
                     return
                 else:
                     clean_text = f"{cmd['content']}\n{rest_arg}".strip() if rest_arg else cmd["content"]
@@ -617,22 +1099,26 @@ class GeminiDiscordBot(discord.Client):
             if handled:
                 return
 
-        # 4. 一般 AI 對話與檔案讀取流程（使用一般免費 Key 池）
-        use_pro = False
+        # 4. 一般 AI 對話與檔案讀取流程（支援雙層分流路由 + 保底池）
+        use_complex = False
+        trigger_reason = ""
         force_model = None
-        if clean_text.lower().startswith("!pro"):
-            use_pro = True
-            clean_text = clean_text[4:].strip()
-        elif clean_text.lower().startswith("!test"):
+
+        complex_cmd_match = re.match(r"^!(pro|complex|deep|think)(?:\s+(.*))?$", clean_text, re.IGNORECASE | re.DOTALL)
+        if complex_cmd_match:
+            use_complex = True
+            trigger_reason = f"手動指令 !{complex_cmd_match.group(1).lower()}"
+            clean_text = (complex_cmd_match.group(2) or "").strip()
+        elif re.match(r"^!test(?:\s+|$)", clean_text, re.IGNORECASE):
             if not user_is_admin:
                 await message.reply("⛔ `!test` 測試指令僅限機器人管理員使用！")
                 return
 
             parts = clean_text.split(maxsplit=2)
             if len(parts) < 2:
-                await message.reply("請輸入要測試的模型名稱，例如：`!test gemma-4-26b-a4b-it 你好`")
+                await message.reply("請輸入要測試的模型名稱，例如：`!test gemini-4-hydrogen 請寫快速排序`")
                 return
-            force_model = parts[1].strip()
+            force_model = normalize_model_name(parts[1].strip())
             clean_text = parts[2].strip() if len(parts) == 3 else "請簡短自我介紹並報上你的模型名稱。"
 
         attachments_to_check = list(message.attachments)
@@ -673,24 +1159,25 @@ class GeminiDiscordBot(discord.Client):
         prompt_text = clean_text if clean_text else "請幫我看看這個檔案的內容並說明重點。"
         guild_id = message.guild.id if message.guild else None
 
-        async with message.channel.typing():
-            try:
-                reply = await asyncio.to_thread(
-                    self.generate_reply_sync,
-                    message.channel.id,
-                    f"{message.author.display_name}：{prompt_text}",
-                    file_parts,
-                    file_names,
-                    guild_id,
-                    use_pro,
-                    has_pdf,
-                    force_model,
-                )
-                clean_reply = format_discord_text(reply)
-                await message.reply(clean_reply[:1950])
-            except Exception as e:
-                log_msg(f"❌ [{self.bot_label}] 發生錯誤：{e}")
-                await message.reply("讀取內容或連線大腦時發生了一點小問題，請稍後再試。")
+        if not force_model and not use_complex and is_complex_query(prompt_text):
+            use_complex = True
+            trigger_reason = "自動偵測複雜推理／程式／長文任務"
+
+        try:
+            await self.generate_and_send_reply(
+                message=message,
+                user_text=f"{message.author.display_name}：{prompt_text}",
+                file_parts=file_parts,
+                file_names=file_names,
+                guild_id=guild_id,
+                use_complex=use_complex,
+                trigger_reason=trigger_reason,
+                has_pdf=has_pdf,
+                force_model=force_model,
+            )
+        except Exception as e:
+            log_msg(f"❌ [{self.bot_label}] 發生錯誤：{e}")
+            await message.reply("讀取內容或連線大腦時發生了一點小問題，請稍後再試。")
 
 
 class BotClusterManager:
@@ -934,7 +1421,10 @@ function renderBots() {
     if (!Array.isArray(bot.auto_reply_channel_ids)) bot.auto_reply_channel_ids = [];
     if (!Array.isArray(bot.custom_commands)) bot.custom_commands = [];
     if (!Array.isArray(bot.admin_api_keys)) bot.admin_api_keys = [];
-    if (!Array.isArray(bot.admin_models)) bot.admin_models = ['gemini-3.8-flash', 'gemini-3.1-flash-lite', 'gemini-3.5-flash-lite'];
+    if (!Array.isArray(bot.models) || bot.models.length === 0) bot.models = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+    if (!Array.isArray(bot.pro_models) || bot.pro_models.length === 0) bot.pro_models = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3-flash'];
+    if (!Array.isArray(bot.fallback_models)) bot.fallback_models = ['gemma-4-31b-it', 'gemma-4-26b-a4b-it'];
+    if (!Array.isArray(bot.admin_models)) bot.admin_models = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
     if (!bot.presence_status) bot.presence_status = 'online';
     if (!bot.activity_type) bot.activity_type = 'playing';
 
@@ -967,7 +1457,17 @@ function renderBots() {
       <div class="list-item">
         <input type="text" value="${escapeHtml(m)}" onchange="botsData[${idx}].pro_models[${mIdx}]=this.value">
         <button class="secondary sm" title="上移優先權" onclick="moveItem(${idx},'pro_models',${mIdx},-1)">↑</button>
+        <button class="secondary sm" title="下移優先權" onclick="moveItem(${idx},'pro_models',${mIdx},1)">↓</button>
         <button class="danger sm" onclick="removeItem(${idx},'pro_models',${mIdx})">✕</button>
+      </div>
+    `).join('');
+
+    const fallbackModelsHtml = (bot.fallback_models || []).map((m, mIdx) => `
+      <div class="list-item">
+        <input type="text" value="${escapeHtml(m)}" onchange="botsData[${idx}].fallback_models[${mIdx}]=this.value">
+        <button class="secondary sm" title="上移優先權" onclick="moveItem(${idx},'fallback_models',${mIdx},-1)">↑</button>
+        <button class="secondary sm" title="下移優先權" onclick="moveItem(${idx},'fallback_models',${mIdx},1)">↓</button>
+        <button class="danger sm" onclick="removeItem(${idx},'fallback_models',${mIdx})">✕</button>
       </div>
     `).join('');
 
@@ -1107,7 +1607,7 @@ function renderBots() {
         </div>
         <div>
           <label>Discord 頭像圖片網址 URL（支援 PNG / JPG 直連）</label>
-          <input type="text" value="${escapeHtml(bot.profile_avatar_url || '')}" placeholder="[https://example.com/avatar.png](https://example.com/avatar.png)" onchange="botsData[${idx}].profile_avatar_url=this.value">
+          <input type="text" value="${escapeHtml(bot.profile_avatar_url || '')}" placeholder="https://example.com/avatar.png" onchange="botsData[${idx}].profile_avatar_url=this.value">
         </div>
       </div>
       <div style="margin-top:10px;">
@@ -1134,21 +1634,26 @@ function renderBots() {
         </div>
       </div>
 
-      <div class="grid-3" style="margin-top:12px;">
+      <div class="grid-2" style="margin-top:12px;">
         <div>
-          <label>日常對話模型輪替順序</label>
+          <label>💬 日常預設模型池（Daily Pool：一般閒聊 / 30s 超時）</label>
           ${modelsHtml}
           <button class="secondary sm" onclick="addItem(${idx},'models','gemini-3.5-flash-lite')">＋ 新增日常模型</button>
+        </div>
+        <div>
+          <label>🧠 複雜推理模型池（Complex Pool：!pro 與自動分流 / 串流 120s）</label>
+          ${proModelsHtml}
+          <button class="secondary sm" onclick="addItem(${idx},'pro_models','gemini-4-hydrogen')">＋ 新增複雜推理模型</button>
+        </div>
+        <div>
+          <label>🛟 保底模型池（Fallback Pool：自動截斷最近 4 輪防 16K TPM）</label>
+          ${fallbackModelsHtml}
+          <button class="secondary sm" onclick="addItem(${idx},'fallback_models','gemma-4-31b-it')">＋ 新增保底模型</button>
         </div>
         <div>
           <label>🛡️ 管理員執法與巡邏模型順序</label>
           ${adminModelsHtml}
           <button class="secondary sm" onclick="addItem(${idx},'admin_models','gemini-3.8-flash')">＋ 新增管理模型</button>
-        </div>
-        <div>
-          <label>!pro 高智商推理模型順序</label>
-          ${proModelsHtml}
-          <button class="secondary sm" onclick="addItem(${idx},'pro_models','gemini-4-hydrogen')">＋ 新增 Pro 模型</button>
         </div>
       </div>
 
@@ -1210,10 +1715,11 @@ function addBot() {
     gemini_api_keys: [""],
     admin_api_keys: [],
     admin_user_ids: [],
-    models: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemma-4-26b-a4b-it", "gemma-4-31b-it"],
-    admin_models: ["gemini-3.8-flash", "gemini-3.1-flash-lite", "gemini-3.5-flash-lite"],
-    pro_models: ["gemini-4-hydrogen", "gemini-3.8-flash"],
-    system_prompt: "你是一個駐紮在 Discord 群組裡的友善聊天夥伴。請用自然、口語化的繁體中文回覆，語氣輕鬆簡潔，避免長篇大論。請勿使用 LaTeX 或 $ 符號包裹數學公式，直接用純文字與常見符號（如 cos(x)、x²、√）表示即可。"
+    models: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+    pro_models: ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3-flash"],
+    fallback_models: ["gemma-4-31b-it", "gemma-4-26b-a4b-it"],
+    admin_models: ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+    system_prompt: "你是一個駐紮在 Discord 群組裡的友善 AI 夥伴，請使用自然、流暢的繁體中文回覆。日常閒聊保持輕鬆簡潔；但當使用者明確要求執行任務（如背誦、列舉數據、寫程式、計算、深度分析）或詢問爭議話題時，必須完整、正面且直率地給出結果與明確觀點，嚴禁打太極、裝傻，或以「太長沒意義」、「不能當飯吃」等藉口敷衍省略。請勿使用 LaTeX 或 $ 符號包裹數學公式，直接用純文字與常見符號（如 cos(x)、x²、√）表示即可。"
   });
   renderBots();
 }
@@ -1398,7 +1904,7 @@ class WebAdminServer:
         await runner.setup()
         site = web.TCPSite(runner, "0.0.0.0", WEB_PORT)
         await site.start()
-        log_msg(f"🌐 網頁管理後台已啟動：[http://0.0.0.0](http://0.0.0.0):{WEB_PORT} （預設密碼：admin）")
+        log_msg(f"🌐 網頁管理後台已啟動：http://0.0.0.0:{WEB_PORT} （預設密碼：admin）")
 
 
 async def main():
