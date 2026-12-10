@@ -14,7 +14,10 @@
 1. 複製範本設定檔並填入真實金鑰：
    ```bash
    cp bots.example.json bots.json
+   cp web_config.example.json web_config.json
+   cp rules.example.json rules.json
    ```
+   > 註：`web_config.json` 與 `rules.json` 若未手動複製，程式啟動或新增群規時亦會自動以預設值建立（網頁後台預設密碼為 `admin`）。
    編輯 `bots.json`，填入：
    - `discord_token`：Discord Bot Token
    - `gemini_api_keys`：一組或多組 Gemini API Key
@@ -58,4 +61,4 @@ systemctl status discord-gemini
 
 ## 資安注意事項
 
-- `bots.json`、`.env`、`*.log`、`*.db`、`__pycache__/`、`venv/` 已列入 `.gitignore`，請勿將任何真實 Token、API Key 或個人 ID 提交至版本控制。
+- `bots.json`、`web_config.json`、`rules.json`、`.env`、`*.log`、`*.db`、`__pycache__/`、`venv/` 已列入 `.gitignore`，請勿將任何真實 Token、API Key、後台密碼或個人／群組 ID 提交至版本控制。
