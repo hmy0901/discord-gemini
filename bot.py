@@ -34,6 +34,7 @@ MODEL_ALIASES = {
 DEFAULT_MODELS = [
     "gemini-3.5-flash-lite",
     "gemini-3.1-flash-lite",
+    "gemini-2.5-flash-lite",
 ]
 
 # 複雜推理模型池（Complex Pool：每日各 20 RPD，合計 80 RPD）
@@ -856,7 +857,8 @@ class GeminiDiscordBot(discord.Client):
 
                         try:
                             if use_streaming and status_msg is not None:
-                                deadline = time.monotonic() + timeout_sec
+                                stream_start = time.monotonic()
+                                deadline = stream_start + timeout_sec
                                 stream = await asyncio.wait_for(
                                     client.aio.models.generate_content_stream(
                                         model=model_name,
@@ -868,48 +870,95 @@ class GeminiDiscordBot(discord.Client):
 
                                 accumulated = ""
                                 blocked_by_safety = False
-                                last_edit_time = time.monotonic()
+                                last_thinking_edit = stream_start
+                                last_edit_time = stream_start
                                 last_edit_len = 0
                                 stream_iter = stream.__aiter__()
+                                next_task: asyncio.Task | None = None
 
-                                while True:
-                                    remaining = deadline - time.monotonic()
-                                    if remaining <= 0:
-                                        raise asyncio.TimeoutError(
-                                            f"{model_name} 串流超過 {timeout_sec:.0f}s"
-                                        )
-                                    try:
-                                        chunk = await asyncio.wait_for(
-                                            stream_iter.__anext__(),
-                                            timeout=remaining,
-                                        )
-                                    except StopAsyncIteration:
-                                        break
+                                try:
+                                    while True:
+                                        if next_task is None:
+                                            next_task = asyncio.ensure_future(stream_iter.__anext__())
 
-                                    chunk_txt, chunk_blocked = extract_response_text_and_safety(chunk)
-                                    if chunk_blocked:
-                                        blocked_by_safety = True
-                                    if chunk_txt:
-                                        accumulated += chunk_txt
                                         now_t = time.monotonic()
-                                        if (
-                                            (now_t - last_edit_time >= STREAM_EDIT_INTERVAL and len(accumulated) > last_edit_len)
-                                            or (len(accumulated) - last_edit_len >= STREAM_EDIT_MIN_CHARS and now_t - last_edit_time >= 1.1)
-                                        ):
-                                            preview = format_discord_text(accumulated)
-                                            if len(preview) <= DISCORD_MSG_LIMIT - 20:
-                                                display = preview + " ▍"
-                                            else:
-                                                display = (
-                                                    preview[: DISCORD_MSG_LIMIT - 60]
-                                                    + "\n\n...（⏳ 內容較長持續生成中，完成後將自動分段補齊）"
+                                        remaining = deadline - now_t
+                                        if remaining <= 0:
+                                            raise asyncio.TimeoutError(
+                                                f"{model_name} 串流超過 {timeout_sec:.0f}s"
+                                            )
+
+                                        wait_slice = min(remaining, 4.0) if not accumulated else remaining
+                                        done, _ = await asyncio.wait({next_task}, timeout=wait_slice)
+
+                                        if next_task not in done:
+                                            now_t = time.monotonic()
+                                            if now_t >= deadline:
+                                                raise asyncio.TimeoutError(
+                                                    f"{model_name} 串流超過 {timeout_sec:.0f}s"
                                                 )
+                                            if not accumulated and (now_t - last_thinking_edit) >= 3.8:
+                                                elapsed = int(now_t - stream_start)
+                                                try:
+                                                    await status_msg.edit(
+                                                        content=f"🧠 正在呼叫高階模型思考中...（已等待 {elapsed}s｜模型：{model_name}）"
+                                                    )
+                                                except discord.HTTPException:
+                                                    pass
+                                                last_thinking_edit = now_t
+                                            continue
+
+                                        try:
+                                            chunk = next_task.result()
+                                        except StopAsyncIteration:
+                                            next_task = None
+                                            break
+                                        finally:
+                                            next_task = None
+
+                                        chunk_txt, chunk_blocked = extract_response_text_and_safety(chunk)
+                                        if chunk_blocked:
+                                            blocked_by_safety = True
+
+                                        now_t = time.monotonic()
+                                        if chunk_txt:
+                                            is_first_text = (len(accumulated) == 0)
+                                            accumulated += chunk_txt
+                                            if (
+                                                is_first_text
+                                                or (now_t - last_edit_time >= STREAM_EDIT_INTERVAL and len(accumulated) > last_edit_len)
+                                                or (len(accumulated) - last_edit_len >= STREAM_EDIT_MIN_CHARS and now_t - last_edit_time >= 1.1)
+                                            ):
+                                                preview = format_discord_text(accumulated)
+                                                if len(preview) <= DISCORD_MSG_LIMIT - 20:
+                                                    display = preview + " ▍"
+                                                else:
+                                                    display = (
+                                                        preview[: DISCORD_MSG_LIMIT - 60]
+                                                        + "\n\n...（⏳ 內容較長持續生成中，完成後將自動分段補齊）"
+                                                    )
+                                                try:
+                                                    await status_msg.edit(content=display)
+                                                except discord.HTTPException:
+                                                    pass
+                                                last_edit_time = now_t
+                                                last_edit_len = len(accumulated)
+                                        elif not accumulated and (now_t - last_thinking_edit) >= 4.0:
+                                            elapsed = int(now_t - stream_start)
                                             try:
-                                                await status_msg.edit(content=display)
+                                                await status_msg.edit(
+                                                    content=f"🧠 正在呼叫高階模型思考中...（已等待 {elapsed}s｜模型：{model_name}）"
+                                                )
                                             except discord.HTTPException:
                                                 pass
-                                            last_edit_time = now_t
-                                            last_edit_len = len(accumulated)
+                                            last_thinking_edit = now_t
+                                finally:
+                                    if next_task is not None and not next_task.done():
+                                        next_task.cancel()
+                                        try:
+                                            await next_task
+                                        except (asyncio.CancelledError, StopAsyncIteration, Exception):
+                                            pass
 
                                 if blocked_by_safety or not accumulated.strip():
                                     last_error = RuntimeError("SAFETY 或空回應")
@@ -1421,7 +1470,7 @@ function renderBots() {
     if (!Array.isArray(bot.auto_reply_channel_ids)) bot.auto_reply_channel_ids = [];
     if (!Array.isArray(bot.custom_commands)) bot.custom_commands = [];
     if (!Array.isArray(bot.admin_api_keys)) bot.admin_api_keys = [];
-    if (!Array.isArray(bot.models) || bot.models.length === 0) bot.models = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
+    if (!Array.isArray(bot.models) || bot.models.length === 0) bot.models = ['gemini-3.5-flash-lite', 'gemini-3.1-flash-lite', 'gemini-2.5-flash-lite'];
     if (!Array.isArray(bot.pro_models) || bot.pro_models.length === 0) bot.pro_models = ['gemini-4-hydrogen', 'gemini-3.8-flash', 'gemini-3.6-flash', 'gemini-3-flash'];
     if (!Array.isArray(bot.fallback_models)) bot.fallback_models = ['gemma-4-31b-it', 'gemma-4-26b-a4b-it'];
     if (!Array.isArray(bot.admin_models)) bot.admin_models = ['gemini-3.8-flash', 'gemini-3.5-flash-lite', 'gemini-3.1-flash-lite'];
@@ -1715,7 +1764,7 @@ function addBot() {
     gemini_api_keys: [""],
     admin_api_keys: [],
     admin_user_ids: [],
-    models: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
+    models: ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash-lite"],
     pro_models: ["gemini-4-hydrogen", "gemini-3.8-flash", "gemini-3.6-flash", "gemini-3-flash"],
     fallback_models: ["gemma-4-31b-it", "gemma-4-26b-a4b-it"],
     admin_models: ["gemini-3.8-flash", "gemini-3.5-flash-lite", "gemini-3.1-flash-lite"],
